@@ -627,9 +627,14 @@ only_lines_changed() {
 
 # Well-formedness check. ossec.conf may hold several <ossec_config> roots, so
 # it is wrapped in a synthetic root first.
-validate_xml() {
-    local f="$1" wrapped="$WORK/validate.xml"
-    { echo "<xdraiv_root>"; sed '/^[[:space:]]*<?xml.*?>[[:space:]]*$/d' "$f"; echo "</xdraiv_root>"; } >"$wrapped"
+# Strict well-formedness check with xmllint (or python3). ossec.conf may hold several
+# <ossec_config> roots, so it is wrapped in a synthetic root first. A UTF-8 BOM and
+# <?xml ...?> declarations are dropped (they are not allowed inside the wrapper).
+# Returns 0 = valid, 1 = not well-formed, 2 = no strict parser on this host.
+xml_strict() {
+    local f="$1" wrapped="$WORK/validate.xml" bom
+    bom=$(printf '\357\273\277')
+    { printf '<xdraiv_root>\n'; sed '1s/^'"$bom"'//; s/<?xml[^?]*?>//g' "$f"; printf '\n</xdraiv_root>\n'; } >"$wrapped"
     if command -v xmllint >/dev/null 2>&1; then
         xmllint --noout "$wrapped" 2>>"$WORK/run.log" && return 0
         return 1
@@ -638,7 +643,14 @@ validate_xml() {
         python3 -c 'import sys,xml.etree.ElementTree as E; E.parse(sys.argv[1])' "$wrapped" 2>>"$WORK/run.log" && return 0
         return 1
     fi
-    # Minimal tag-balance check (no xmllint/python3 on this host).
+    return 2
+}
+
+# Lenient tag-balance check (comments skipped). Wazuh's own parser is lenient, e.g. the
+# default macOS ossec.conf has unescaped && in a <command>, which strict XML rejects.
+xml_balanced() {
+    local f="$1" wrapped="$WORK/validate-balanced.xml"
+    { echo "<xdraiv_root>"; cat "$f"; echo "</xdraiv_root>"; } >"$wrapped"
     awk '
     { s=$0; out=""
       while (length(s)>0) {
@@ -655,6 +667,28 @@ validate_xml() {
       }
     }
     END { if (bad || d!=0 || inc) exit 1 }' "$wrapped"
+}
+
+# validate_rewrite <original> <new>: the rewrite must not make ossec.conf worse.
+# Original passes strict validation -> the new file must pass it too.
+# Original fails strict validation -> strict validation is not required; the new file must
+# pass the tag-balance check (the caller has already checked that only the address lines changed).
+validate_rewrite() {
+    local orig="$1" new="$2" rc
+    xml_strict "$orig"; rc=$?
+    if [ "$rc" = 0 ]; then
+        xml_strict "$new" && { info "XML validation: strict check passed"; return 0; }
+        err "new ossec.conf failed XML validation (the original passed it)"
+        return 1
+    fi
+    if [ "$rc" = 2 ]; then
+        info "XML validation: no xmllint/python3, using the tag-balance check"
+    else
+        info "XML validation: the original ossec.conf is not strict XML (accepted by Wazuh); using the tag-balance check"
+    fi
+    xml_balanced "$new" && return 0
+    err "new ossec.conf failed the tag-balance check"
+    return 1
 }
 
 # --- environment checks -------------------------------------------------------
@@ -959,7 +993,7 @@ set_agent_name_in_conf() { # name
     else
         return 1
     fi
-    validate_xml "$new" || return 1
+    validate_rewrite "$CONF" "$new" || return 1
     cat "$new" >"$CONF" && grep -q "<agent_name>$1</agent_name>" "$CONF"
 }
 
@@ -1168,7 +1202,7 @@ ENTRIES
             err "internal check failed: rewrite touched more than the address lines; nothing written"
             RESULT_MSG="rewrite check failed"; OUTCOME="write_fail"; finish $EXIT_WRITE
         fi
-        if ! validate_xml "$WORK/ossec.conf.new"; then
+        if ! validate_rewrite "$CONF" "$WORK/ossec.conf.new"; then
             err "new ossec.conf failed XML validation; nothing written"; RESULT_MSG="validation failed"; OUTCOME="write_fail"; finish $EXIT_WRITE
         fi
         if ! restore_conf "$WORK/ossec.conf.new"; then
