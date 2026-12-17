@@ -22,7 +22,7 @@
 #
 # Run with --help for options and exit codes. See unified-installer/README.md.
 # =============================================================================
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.0.2"
 OS_FLAVOR="macos"
 DEFAULT_OSSEC_DIR="/Library/Ossec"
 DEFAULT_LOG_DIR="/Library/Logs/XDRAIV/agent-install-or-update"
@@ -124,7 +124,8 @@ Exit codes:
   20 DNS resolution of the --manager hostname failed (nothing changed / installed)
   21 TCP 1514 to the manager failed (nothing changed / installed)
   30 writing/validating ossec.conf failed (original restored)
-  31 agent did not reconnect after the update; configuration rolled back
+  31 agent did not reconnect after the update, or failed to start with the new
+     configuration (even after one retry); configuration rolled back
   32 rollback failed - manual action needed
   33 client.keys changed during the run (agent identity) - investigate
   34 --rollback restored the backup but the agent did not reconnect in time
@@ -293,6 +294,7 @@ build_final() {
         port) head="TCP 1514 to $h is not reachable. Nothing was $what."; next="Check firewall/proxy rules for $h:1514 and re-run." ;;
         write_fail) head="Could not write or validate ossec.conf (${RESULT_MSG:-write failed}). The original configuration is in place."; next="Check disk space and permissions on ossec.conf." ;;
         not_connected) head="Agent did not reconnect to $MANAGER_FQDN. Changes were rolled back."; next="Check connectivity to $MANAGER_FQDN:1514 and ossec.log, then re-run." ;;
+        start_failed) head="Agent failed to start with the new configuration. Changes were rolled back."; next="Check the run log and $OSSEC_DIR/logs/ossec.log, then re-run." ;;
         rollback_failed) head="Rollback failed. Manual action needed."; next="Copy $BACKUP_DIR/ossec.conf to $CONF and restart the agent." ;;
         identity) head="client.keys changed during the run (agent identity). Investigate."; next="Contact XDRAIV support; a copy is in $BACKUP_DIR/client.keys.readonly-copy." ;;
         rollback_not_connected) head="Rollback restored the backup, but the agent did not reconnect in time."; next="Check the agent's connection in ossec.log." ;;
@@ -740,6 +742,82 @@ restart_agent() { # update branch
     os_restart_agent >>"$WORK/run.log" 2>&1
 }
 
+# --- restart hardening (v1.0.2) -------------------------------------------------
+# Seen on macOS with Wazuh 4.11.2: "wazuh-control restart" printed
+# "wazuh-agentd: Process <pid> not used by Wazuh, removing .. / wazuh-agentd did not start",
+# returned nonzero and left agentd dead, while a later start worked. So after every restart:
+# if the restart command failed or agentd is not running, retry once (stop, wait, remove stale
+# agentd pid files, start; macOS: then launchctl kickstart). If agentd is still not running,
+# there is no point waiting for a connection.
+RESTART_RETRY_SLEEP=3
+
+ctl_log() { # run a service command, output -> run log
+    "$@" >>"$WORK/run.log" 2>&1
+}
+
+agent_running() { # os_agent_running; an agentd that is still starting up gets 2s
+    os_agent_running && return 0
+    sleep 2
+    os_agent_running
+}
+
+stop_agent_svc() {
+    if [ -n "$TEST_ROOT" ] && [ "$BRANCH" = update ]; then ctl_log "$OSSEC_DIR/bin/wazuh-control" stop
+    else ctl_log os_stop_agent; fi
+}
+
+start_agent_svc() {
+    local rc=0
+    if [ -n "$TEST_ROOT" ]; then ctl_log "$OSSEC_DIR/bin/wazuh-control" start || rc=$?
+    elif [ "$BRANCH" = update ] && [ -x "$OSSEC_DIR/bin/wazuh-control" ]; then ctl_log "$OSSEC_DIR/bin/wazuh-control" start || rc=$?
+    else ctl_log os_start_agent || rc=$?; fi
+    return $rc
+}
+
+remove_stale_agentd_pids() { # $OSSEC_DIR/var/run agentd pid files whose process is not a live agentd
+    local f pid cmd found=0
+    for f in "$OSSEC_DIR"/var/run/*agentd*.pid "$OSSEC_DIR"/var/run/*/*agentd*.pid; do
+        [ -f "$f" ] || continue
+        pid=$(tr -cd '0-9' <"$f" 2>/dev/null)
+        [ -n "$pid" ] || pid=$(printf '%s' "${f##*/}" | tr -cd '0-9')
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            cmd=$(ps -p "$pid" -o comm= 2>/dev/null)
+            case "$cmd" in *agentd*) continue ;; esac
+            [ -z "$cmd" ] && continue   # cannot tell: leave it to wazuh-control
+        fi
+        if rm -f "$f" 2>/dev/null; then info "removed stale pid file $f"; found=1; fi
+    done
+    [ "$found" = 1 ] || info "no stale agentd pid files in $OSSEC_DIR/var/run"
+    return 0
+}
+
+retry_agent_start() { # why -> 0 if agentd is running afterwards
+    local rc
+    warn "agent $1; retrying once: stop, wait ${RESTART_RETRY_SLEEP}s, clear stale pid files, start"
+    stop_agent_svc || info "the agent stop command reported an error (continuing)"
+    sleep "$RESTART_RETRY_SLEEP"
+    remove_stale_agentd_pids
+    info "starting the Wazuh agent again"
+    if start_agent_svc; then rc=0; else rc=1; warn "the agent start command reported an error"; fi
+    if agent_running; then info "wazuh-agentd is running after the retry"; return 0; fi
+    if [ "$OS_FLAVOR" = macos ] && [ -z "$TEST_ROOT" ] && command -v launchctl >/dev/null 2>&1; then
+        info "wazuh-agentd still not running; trying: launchctl kickstart -k system/com.wazuh.agent"
+        ctl_log launchctl kickstart -k system/com.wazuh.agent || warn "launchctl kickstart reported an error"
+        if agent_running; then info "wazuh-agentd is running after launchctl kickstart"; return 0; fi
+    fi
+    err "wazuh-agentd is not running after the retry (start rc=$rc)"
+    return 1
+}
+
+ensure_agent_started() { # restart-command-rc -> 0 if agentd is running (after a retry if needed)
+    local why=""
+    if ! agent_running; then why="is not running after the restart"
+    elif [ "$1" -ne 0 ]; then why="restart command failed"
+    fi
+    [ -z "$why" ] && return 0
+    retry_agent_start "$why"
+}
+
 set_agent_paths() {
     CONF="$OSSEC_DIR/etc/ossec.conf"
     KEYS="$OSSEC_DIR/etc/client.keys"
@@ -883,13 +961,18 @@ wait_connected() { # offset timeout -> 0 if a NEW "Connected to the server" line
     return 1
 }
 
-restart_and_wait() { # timeout
-    local off
+restart_and_wait() { # timeout -> 0 connected; 1 not connected; 2 agentd not running (no wait)
+    local off rc=0
     off=$(file_size "$OSSEC_LOG")
     info "Restarting the Wazuh agent ..."
-    if ! restart_agent; then
-        warn "agent restart command failed"
+    restart_agent || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        warn "agent restart command failed (exit $rc)"
         note restart "the agent restart command reported an error"
+    fi
+    if ! ensure_agent_started "$rc"; then
+        CONNECTED_LINE="wazuh-agentd not running after the restart and one retry"
+        return 2
     fi
     info "Waiting up to ${1}s for a new 'Connected to the server' line in $OSSEC_LOG"
     wait_connected "$off" "$1"
@@ -936,10 +1019,12 @@ do_rollback() {
     ar_restore_from_backup "$latest" || { err "could not restore AR scripts"; RESULT_MSG="rollback failed"; OUTCOME="rollback_failed"; finish $EXIT_ROLLBACK_FAILED; }
     echo "# rolled back $(date)" >>"$latest/manifest"
     if grep -q '^conf ' "$latest/manifest"; then
-        if restart_and_wait "$TIMEOUT"; then
+        restart_and_wait "$TIMEOUT"; rc=$?
+        if [ "$rc" = 0 ]; then
             RESULT_MSG="rolled back and reconnected"; OUTCOME="rollback_ok"; finish $EXIT_OK
         fi
-        note conn "agent has not logged a new connection since the rollback restart"
+        if [ "$rc" = 2 ]; then note conn "agent is not running after the rollback restart and one retry"
+        else note conn "agent has not logged a new connection since the rollback restart"; fi
         RESULT_MSG="rolled back but agent did not reconnect"; OUTCOME="rollback_not_connected"; finish $EXIT_ROLLBACK_NOT_CONNECTED
     fi
     RESULT_MSG="rolled back (AR scripts only, no restart needed)"; OUTCOME="rollback_ar_ok"; finish $EXIT_OK
@@ -1057,7 +1142,9 @@ install_agent() {
     os_start_agent >>"$WORK/run.log" 2>&1 || warn "the agent start command reported an error"
     if ! os_agent_running; then
         sleep 3
-        os_agent_running || install_fail $EXIT_SERVICE install_service "agent service not running"
+        if ! os_agent_running; then
+            retry_agent_start "is not running after the start" || install_fail $EXIT_SERVICE install_service "agent service not running"
+        fi
     fi
     while :; do
         first=10; [ "$TIMEOUT" -lt "$first" ] && first="$TIMEOUT"
@@ -1066,7 +1153,9 @@ install_agent() {
         if [ "$rc" = 1 ]; then
             # same as the dashboard command: no connection after the first seconds -> one restart
             info "not connected after ${first}s; restarting the agent once"
-            os_restart_agent >>"$WORK/run.log" 2>&1 || warn "agent restart reported an error"
+            rc=0; os_restart_agent >>"$WORK/run.log" 2>&1 || rc=$?
+            [ "$rc" = 0 ] || warn "agent restart reported an error (exit $rc)"
+            ensure_agent_started "$rc" || install_fail $EXIT_SERVICE install_service "agent service not running after the restart"
             install_wait "$off" "$((TIMEOUT - first))"; rc=$?
         fi
         case "$rc" in
@@ -1215,19 +1304,33 @@ ENTRIES
         ADDR_CHANGED=1
         info "ossec.conf updated (lines $change_lines -> $MANAGER_FQDN)"
 
-        if ! restart_and_wait "$TIMEOUT"; then
-            err "agent did not reconnect to $MANAGER_FQDN within ${TIMEOUT}s; rolling back ossec.conf"
+        restart_and_wait "$TIMEOUT"; rc=$?
+        if [ "$rc" != 0 ]; then
+            START_FAILED=0
+            if [ "$rc" = 2 ]; then
+                START_FAILED=1
+                err "agent failed to start with the new configuration (wazuh-agentd not running after the restart and one retry); rolling back ossec.conf"
+            else
+                err "agent did not reconnect to $MANAGER_FQDN within ${TIMEOUT}s; rolling back ossec.conf"
+            fi
             if ! restore_conf "$BACKUP_DIR/ossec.conf"; then
                 err "ROLLBACK FAILED: copy $BACKUP_DIR/ossec.conf to $CONF manually and restart the agent"
                 RESULT_MSG="rollback failed"; OUTCOME="rollback_failed"; finish $EXIT_ROLLBACK_FAILED
             fi
             ADDR_CHANGED=0
             echo "# auto-rolled back $(date)" >>"$BACKUP_DIR/manifest"
-            if restart_and_wait "$TIMEOUT"; then
+            restart_and_wait "$TIMEOUT"; rc=$?
+            if [ "$rc" = 0 ]; then
                 info "previous configuration restored and agent reconnected"
+            elif [ "$rc" = 2 ]; then
+                warn "previous configuration restored, but the agent is not running (restart and retry failed)"
+                note conn "previous configuration restored, but the agent is not running"
             else
                 warn "previous configuration restored, but agent has not reconnected yet"
                 note conn "previous configuration restored, but the agent has not reconnected yet"
+            fi
+            if [ "$START_FAILED" = 1 ]; then
+                RESULT_MSG="agent failed to start with the new configuration; rolled back"; OUTCOME="start_failed"; finish $EXIT_NOT_CONNECTED
             fi
             RESULT_MSG="not connected via $MANAGER_FQDN; rolled back"; OUTCOME="not_connected"; finish $EXIT_NOT_CONNECTED
         fi
